@@ -22,7 +22,7 @@ struct PaywallView: View {
     @State private var selectedPlan: PlanOption = .annual
     @State private var statusBanner: String?
 
-    private static let privacyPolicyURL = URL(string: "https://swipeclean.app/privacy")!
+    private static let privacyPolicyURL = URL(string: "https://matinarslan85.github.io/SwipeClean/privacy.html")!
     private static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
 
     private var annualDisplayPrice: String {
