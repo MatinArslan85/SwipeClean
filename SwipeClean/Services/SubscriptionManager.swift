@@ -86,6 +86,7 @@ final class SubscriptionManager {
     @ObservationIgnored private let quotaStorageKey: String
     @ObservationIgnored private let calendar: Calendar
     @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored private let debugUnlockPro: Bool
     @ObservationIgnored private var transactionUpdatesTask: Task<Void, Never>?
 
     private struct DailyQuotaRecord: Codable {
@@ -104,6 +105,15 @@ final class SubscriptionManager {
         self.quotaStorageKey = quotaStorageKey
         self.calendar = calendar
         self.now = now
+        #if DEBUG
+        self.debugUnlockPro = startStoreKitListener
+        #else
+        self.debugUnlockPro = false
+        #endif
+
+        if self.debugUnlockPro {
+            self.activeTier = .proLifetime
+        }
 
         if startStoreKitListener {
             transactionUpdatesTask = observeTransactionUpdates()
@@ -214,6 +224,10 @@ final class SubscriptionManager {
             } else if transaction.productID == Self.proAnnualProductID {
                 resolved = .proAnnual
             }
+        }
+
+        if resolved == .free && debugUnlockPro {
+            resolved = .proLifetime
         }
 
         activeTier = resolved
