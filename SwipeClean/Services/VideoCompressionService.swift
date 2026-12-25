@@ -3,7 +3,9 @@ import BackgroundTasks
 import CoreLocation
 import Foundation
 import Observation
+import os
 import Photos
+import UIKit
 import UserNotifications
 
 /// HEVC video compression presets balancing visual fidelity and storage reduction.
@@ -224,8 +226,8 @@ final class VideoCompressionService {
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let queueStorageKey: String
     @ObservationIgnored private var compressionTask: Task<Void, Never>?
-    @ObservationIgnored private static var didRegisterBackgroundHandler = false
     @ObservationIgnored private static weak var activeBackgroundService: VideoCompressionService?
+    @ObservationIgnored private static var registeredContinuedTaskIDs: Set<String> = []
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -273,24 +275,11 @@ final class VideoCompressionService {
 
     // MARK: - iOS 26+ BGContinuedProcessingTask Registration
 
-    /// Registers the iOS 26+ `BGContinuedProcessingTask` handler once at app launch.
+    /// No-op hook retained for app launch compatibility: iOS 26 `BGContinuedProcessingTask`
+    /// identifiers matching the Info.plist wildcard are explicitly exempt from launch-time
+    /// registration and MUST be registered with their exact concrete run ID right before submit.
     static func registerBackgroundContinuationHandlerIfAvailable() {
-        guard !didRegisterBackgroundHandler else { return }
-        if #available(iOS 26.0, *) {
-            didRegisterBackgroundHandler = true
-            BGTaskScheduler.shared.register(
-                forTaskWithIdentifier: backgroundTaskWildcardIdentifier,
-                using: nil
-            ) { task in
-                guard let continuedTask = task as? BGContinuedProcessingTask else {
-                    task.setTaskCompleted(success: false)
-                    return
-                }
-                Task { @MainActor in
-                    await handleContinuedProcessingTask(continuedTask)
-                }
-            }
-        }
+        // Concrete continued-processing task IDs are registered on demand per batch run.
     }
 
     @available(iOS 26.0, *)
@@ -302,9 +291,9 @@ final class VideoCompressionService {
 
         let currentQueue = service.queueState
         let total = max(1, currentQueue?.orderedAssetIDs.count ?? 1)
-        task.progress.totalUnitCount = Int64(total)
+        task.progress.totalUnitCount = Int64(total * 100)
         let alreadyDone = total - (currentQueue?.remainingAssetIDs.count ?? 0)
-        task.progress.completedUnitCount = Int64(alreadyDone)
+        task.progress.completedUnitCount = Int64(alreadyDone * 100)
 
         task.expirationHandler = {
             Task { @MainActor in
@@ -315,14 +304,14 @@ final class VideoCompressionService {
         }
 
         await service.executeQueue(
-            onItemProgress: { done, totalCount, subtitle in
-                task.progress.totalUnitCount = Int64(max(1, totalCount))
-                task.progress.completedUnitCount = Int64(min(done, totalCount))
+            onItemProgress: { fraction, subtitle in
+                task.progress.totalUnitCount = 1000
+                task.progress.completedUnitCount = Int64((fraction * 1000.0).rounded())
                 task.updateTitle("Compressing Videos", subtitle: subtitle)
             }
         )
 
-        let finishedCleanly = service.queueState?.isFinished == true
+        let finishedCleanly = service.queueState == nil || service.queueState?.isFinished == true
         task.setTaskCompleted(success: finishedCleanly)
     }
 
@@ -460,35 +449,64 @@ final class VideoCompressionService {
 
     private func runOrSubmitContinuedQueue() async {
         Self.activeBackgroundService = self
-        if #available(iOS 26.0, *) {
-            Self.registerBackgroundContinuationHandlerIfAvailable()
-            let remaining = queueState?.remainingAssetIDs.count ?? 0
-            let runID = UUID().uuidString.prefix(8)
-            let request = BGContinuedProcessingTaskRequest(
-                identifier: "\(Self.backgroundTaskPrefix)\(runID)",
-                title: "Compressing Videos",
-                subtitle: "\(remaining) \(remaining == 1 ? "video" : "videos") queued (HEVC)"
-            )
-            request.strategy = .queue
 
-            // Submit background continuation request when running on a real iOS 26 device;
-            // fall back cleanly to foreground execution on Simulator or if scheduler rejects.
-            if (try? BGTaskScheduler.shared.submit(request)) != nil {
-                // Keep UI responsive while BGContinuedProcessingTask drives execution, or if it doesn't
-                // launch immediately in Simulator, run directly.
-                #if !targetEnvironment(simulator)
-                isCompressing = true
-                statusText = "Running with iOS background continuation…"
-                return
-                #endif
+        #if !targetEnvironment(simulator)
+        if #available(iOS 26.0, *) {
+            let remaining = queueState?.remainingAssetIDs.count ?? 0
+            let runIdentifier = "\(Self.backgroundTaskPrefix)\(UUID().uuidString.prefix(8).lowercased())"
+
+            // Register this exact concrete run ID ONCE before submitting;
+            // never call submit() unless register() returns true (prevents NSInternalInconsistencyException).
+            let didRegister: Bool
+            if Self.registeredContinuedTaskIDs.contains(runIdentifier) {
+                didRegister = true
+            } else {
+                let ok = BGTaskScheduler.shared.register(
+                    forTaskWithIdentifier: runIdentifier,
+                    using: nil
+                ) { task in
+                    guard let continuedTask = task as? BGContinuedProcessingTask else {
+                        task.setTaskCompleted(success: false)
+                        return
+                    }
+                    Task { @MainActor in
+                        await Self.handleContinuedProcessingTask(continuedTask)
+                    }
+                }
+                if ok {
+                    Self.registeredContinuedTaskIDs.insert(runIdentifier)
+                }
+                didRegister = ok
+            }
+
+            if didRegister {
+                let request = BGContinuedProcessingTaskRequest(
+                    identifier: runIdentifier,
+                    title: "Compressing Videos",
+                    subtitle: "\(remaining) \(remaining == 1 ? "video" : "videos") queued (HEVC)"
+                )
+                // Use `.fail` so if iOS cannot launch the continued task immediately,
+                // we fall through cleanly to direct foreground execution instead of hanging.
+                request.strategy = .fail
+
+                if (try? BGTaskScheduler.shared.submit(request)) != nil {
+                    statusText = "Starting HEVC compression…"
+                    // Wait briefly for the system launch handler to claim `isCompressing`;
+                    // if iOS does not launch it right away, fall back smoothly to foreground execution.
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if isCompressing || queueState == nil || queueState?.isFinished == true {
+                        return
+                    }
+                }
             }
         }
+        #endif
 
         await executeQueue(onItemProgress: nil)
     }
 
     private func executeQueue(
-        onItemProgress: (@MainActor (Int, Int, String) -> Void)?
+        onItemProgress: (@MainActor (Double, String) -> Void)?
     ) async {
         guard !isCompressing, let initialState = queueState else { return }
         let remainingIDs = initialState.remainingAssetIDs
@@ -500,6 +518,20 @@ final class VideoCompressionService {
         isCompressing = true
         let preset = initialState.preset
         let totalCount = initialState.orderedAssetIDs.count
+
+        // Universal background-time protection so short app switches never interrupt encoding.
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "SwipeCleanHEVCCompression") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.pauseForSystemInterruption(
+                    reason: "Paused in background — tap Resume to continue remaining videos"
+                )
+            }
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+        }
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -515,8 +547,9 @@ final class VideoCompressionService {
 
                 let subtitle = "Compressing video \(completedSoFar + 1) of \(totalCount)…"
                 self.statusText = subtitle
-                self.progress = Double(completedSoFar) / Double(max(1, totalCount))
-                onItemProgress?(completedSoFar, totalCount, subtitle)
+                let baseFraction = Double(completedSoFar) / Double(max(1, totalCount))
+                self.progress = baseFraction
+                onItemProgress?(baseFraction, subtitle)
 
                 let phAsset = await Task.detached(priority: .userInitiated) {
                     Self.fetchSingleAsset(localIdentifier: assetID)
@@ -529,7 +562,21 @@ final class VideoCompressionService {
                 }
 
                 do {
-                    let result = try await Self.compressAndSaveVideo(asset: phAsset, preset: preset)
+                    let result = try await Self.compressAndSaveVideo(
+                        asset: phAsset,
+                        preset: preset,
+                        onProgress: { [weak self] itemFraction in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isCompressing else { return }
+                                let overall = min(
+                                    0.99,
+                                    (Double(completedSoFar) + itemFraction) / Double(max(1, totalCount))
+                                )
+                                self.progress = overall
+                                onItemProgress?(overall, subtitle)
+                            }
+                        }
+                    )
                     if result.accepted {
                         state.markCompleted(assetID, savedBytes: result.savedBytes)
                         self.pendingOriginalAssets.append(phAsset)
@@ -552,8 +599,9 @@ final class VideoCompressionService {
                 }
 
                 let updatedDone = totalCount - (self.queueState?.remainingAssetIDs.count ?? 0)
-                self.progress = Double(updatedDone) / Double(max(1, totalCount))
-                onItemProgress?(updatedDone, totalCount, "Completed \(updatedDone) of \(totalCount)")
+                let updatedFraction = Double(updatedDone) / Double(max(1, totalCount))
+                self.progress = updatedFraction
+                onItemProgress?(updatedFraction, "Completed \(updatedDone) of \(totalCount)")
             }
 
             if let finalState = self.queueState {
@@ -579,6 +627,11 @@ final class VideoCompressionService {
         await task.value
         compressionTask = nil
         isCompressing = false
+
+        if bgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
     }
 
     // MARK: - Persistence Helpers
@@ -659,7 +712,15 @@ final class VideoCompressionService {
         options.isNetworkAccessAllowed = true
 
         return try await withCheckedThrowingContinuation { continuation in
+            let resumed = OSAllocatedUnfairLock(initialState: false)
             PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, info in
+                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                    if alreadyResumed { return false }
+                    alreadyResumed = true
+                    return true
+                }
+                guard shouldResume else { return }
+
                 if let error = info?[PHImageErrorKey] as? Error {
                     continuation.resume(throwing: error)
                     return
@@ -723,7 +784,8 @@ final class VideoCompressionService {
 
     private nonisolated static func compressAndSaveVideo(
         asset: PHAsset,
-        preset: VideoCompressionPreset
+        preset: VideoCompressionPreset,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> SingleVideoCompressionResult {
         let avAsset = try await fetchAVAsset(for: asset)
         let originalBytes = PhotoLibraryManager.computeFileSize(for: asset)
@@ -741,7 +803,8 @@ final class VideoCompressionService {
             avAsset: avAsset,
             preset: preset,
             outputURL: outputURL,
-            timeRange: nil
+            timeRange: nil,
+            onProgress: onProgress
         )
 
         // Safety Guard: abort/skip automatically if compressed output is not smaller than original.
@@ -774,7 +837,8 @@ final class VideoCompressionService {
         avAsset: AVAsset,
         preset: VideoCompressionPreset,
         outputURL: URL,
-        timeRange: CMTimeRange?
+        timeRange: CMTimeRange?,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> Int64 {
         let compatible = AVAssetExportSession.exportPresets(compatibleWith: avAsset)
         let chosenPreset: String
@@ -798,6 +862,16 @@ final class VideoCompressionService {
         let fileType: AVFileType = session.supportedFileTypes.contains(.mov) ? .mov : .mp4
 
         if #available(iOS 18.0, *) {
+            let progressTask: Task<Void, Never>? = onProgress.map { callback in
+                Task {
+                    for await state in session.states(updateInterval: 0.25) {
+                        if case .exporting(let prog) = state {
+                            callback(prog.fractionCompleted)
+                        }
+                    }
+                }
+            }
+            defer { progressTask?.cancel() }
             try await session.export(to: outputURL, as: fileType)
         } else {
             session.outputURL = outputURL

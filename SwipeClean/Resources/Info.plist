@@ -6,6 +6,10 @@
 	<string>SwipeClean accesses your Photo Library exclusively on your device so you can quickly review and clean up screenshots, large videos, and unwanted photos. Nothing is ever uploaded.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.matinarslan.swipeclean.videocompression.*</string>
