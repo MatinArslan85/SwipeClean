@@ -262,9 +262,16 @@ struct VideoCompressionView: View {
                     .foregroundStyle(Theme.textPrimary)
             }
 
-            Text("Review your compressed copies, then move originals to Recently Deleted or Trash Queue to reclaim Est. \(ByteFormatter.string(from: service.pendingReclaimableBytes)).")
-                .font(.caption)
-                .foregroundStyle(Theme.textSecondary)
+            if service.pendingOriginalBytes > 0 && service.pendingCompressedBytes > 0 {
+                let pct = Int(((Double(service.pendingReclaimableBytes) / Double(service.pendingOriginalBytes)) * 100.0).rounded())
+                Text("\(ByteFormatter.string(from: service.pendingOriginalBytes)) → \(ByteFormatter.string(from: service.pendingCompressedBytes)) · Saved \(ByteFormatter.string(from: service.pendingReclaimableBytes)) (\(pct)%). Move originals to Recently Deleted or Trash Queue to reclaim space.")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Theme.textSecondary)
+            } else {
+                Text("Review your compressed copies, then move originals to Recently Deleted or Trash Queue to reclaim \(ByteFormatter.string(from: service.pendingReclaimableBytes)).")
+                    .font(.caption)
+                    .foregroundStyle(Theme.textSecondary)
+            }
 
             HStack(spacing: 10) {
                 Button {

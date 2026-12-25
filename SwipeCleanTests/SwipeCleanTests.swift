@@ -1825,4 +1825,42 @@ final class SwipeCleanTests: XCTestCase {
         XCTAssertEqual(decoded.resolvedPhotoBytesFreed, 524_288_000)
         XCTAssertEqual(decoded.dailyFreedBytes, [:])
     }
+
+    func testVideoCompressionBitrateAlignmentAndEvenDimensions() {
+        // 4K 60s video (~240 MB, ~32 Mbps)
+        let originalBytes: Int64 = 240 * 1_048_576
+        let duration: TimeInterval = 60.0
+
+        let spaceBps = VideoCompressionPreset.spaceSaver.effectiveVideoBitrate(
+            originalBytes: originalBytes, durationSeconds: duration, pixelWidth: 3840, pixelHeight: 2160
+        )
+        let balancedBps = VideoCompressionPreset.balanced1080p.effectiveVideoBitrate(
+            originalBytes: originalBytes, durationSeconds: duration, pixelWidth: 3840, pixelHeight: 2160
+        )
+        let highBps = VideoCompressionPreset.highQualityOriginal.effectiveVideoBitrate(
+            originalBytes: originalBytes, durationSeconds: duration, pixelWidth: 3840, pixelHeight: 2160
+        )
+
+        XCTAssertLessThan(spaceBps, balancedBps)
+        XCTAssertLessThan(balancedBps, highBps)
+
+        // Estimated bytes align directly with effectiveVideoBitrate + 128 kbps audio + 4% container overhead
+        let estBalanced = VideoCompressionPreset.balanced1080p.estimateOutputBytes(
+            originalBytes: originalBytes, durationSeconds: duration, pixelWidth: 3840, pixelHeight: 2160
+        )
+        let expectedBytes = Int64((((balancedBps + VideoCompressionPreset.targetAudioBitsPerSecond) / 8.0) * duration) * 1.04)
+        XCTAssertEqual(estBalanced, expectedBytes)
+
+        // Target dimensions must always be even-aligned and respect aspect ratio
+        let dims720 = VideoCompressionPreset.spaceSaver.targetDimensions(pixelWidth: 3840, pixelHeight: 2160)
+        XCTAssertEqual(dims720.width, 1280)
+        XCTAssertEqual(dims720.height, 720)
+        XCTAssertEqual(dims720.width % 2, 0)
+        XCTAssertEqual(dims720.height % 2, 0)
+
+        let dimsOdd = VideoCompressionPreset.balanced1080p.targetDimensions(pixelWidth: 2161, pixelHeight: 3841)
+        XCTAssertEqual(dimsOdd.width % 2, 0)
+        XCTAssertEqual(dimsOdd.height % 2, 0)
+        XCTAssertLessThanOrEqual(max(dimsOdd.width, dimsOdd.height), 1920)
+    }
 }

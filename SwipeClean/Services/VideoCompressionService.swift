@@ -48,16 +48,78 @@ enum VideoCompressionPreset: String, CaseIterable, Identifiable, Codable, Sendab
         }
     }
 
-    /// Approximate target bitrate in bits per second used for pre-encode output size estimation.
+    /// Ceiling video bitrate in bits per second for bitrate-controlled HEVC `AVAssetWriter`.
     var targetBitsPerSecond: Double {
         switch self {
-        case .balanced1080p: return 5_500_000     // ~5.5 Mbps 1080p HEVC
-        case .highQualityOriginal: return 11_000_000 // ~11 Mbps HEVC original resolution
-        case .spaceSaver: return 2_600_000        // ~2.6 Mbps 720p compact
+        case .balanced1080p: return 4_200_000        // ~4.2 Mbps 1080p HEVC
+        case .highQualityOriginal: return 8_500_000  // ~8.5 Mbps HEVC (up to 11 Mbps for 4K)
+        case .spaceSaver: return 1_800_000           // ~1.8 Mbps 720p HEVC
         }
     }
 
-    /// Estimates output file size in bytes before encoding.
+    /// Maximum long-edge resolution in pixels (`nil` preserves original resolution).
+    var maxLongEdgePixels: Int? {
+        switch self {
+        case .balanced1080p: return 1920
+        case .highQualityOriginal: return nil
+        case .spaceSaver: return 1280
+        }
+    }
+
+    /// Conservative bitrate reduction ratio relative to the source video's own bitrate
+    /// so already-compact videos are never bloated and estimates match `AVAssetWriter` output.
+    var maxBitrateRatio: Double {
+        switch self {
+        case .balanced1080p: return 0.58
+        case .highQualityOriginal: return 0.72
+        case .spaceSaver: return 0.42
+        }
+    }
+
+    /// Exact target audio bitrate used by both the estimator and `AVAssetWriter` AAC input.
+    nonisolated static let targetAudioBitsPerSecond: Double = 128_000
+
+    /// Computes the exact target video bitrate (bps) fed into `AVAssetWriter` AND used for UI size estimation.
+    nonisolated func effectiveVideoBitrate(
+        originalBytes: Int64,
+        durationSeconds: TimeInterval,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> Double {
+        let safeDuration = max(1.0, durationSeconds)
+        let ceiling: Double
+        if self == .highQualityOriginal {
+            let maxEdge = max(pixelWidth, pixelHeight)
+            ceiling = maxEdge >= 3000 ? 11_000_000 : (maxEdge >= 1800 ? 7_500_000 : 4_800_000)
+        } else {
+            ceiling = targetBitsPerSecond
+        }
+
+        guard originalBytes > 0 else { return ceiling }
+        let originalTotalBps = (Double(originalBytes) * 8.0) / safeDuration
+        let originalVideoBps = max(350_000, originalTotalBps - Self.targetAudioBitsPerSecond)
+        let ratioTarget = originalVideoBps * maxBitrateRatio
+        return max(350_000, min(ceiling, ratioTarget))
+    }
+
+    /// Computes even-aligned target video dimensions preserving aspect ratio (required by VideoToolbox HEVC).
+    nonisolated func targetDimensions(pixelWidth: Int, pixelHeight: Int) -> (width: Int, height: Int) {
+        let safeW = max(16, pixelWidth)
+        let safeH = max(16, pixelHeight)
+        guard let maxEdge = maxLongEdgePixels else {
+            return (max(16, safeW & ~1), max(16, safeH & ~1))
+        }
+        let currentMax = max(safeW, safeH)
+        guard currentMax > maxEdge else {
+            return (max(16, safeW & ~1), max(16, safeH & ~1))
+        }
+        let scale = Double(maxEdge) / Double(currentMax)
+        let scaledW = max(16, Int((Double(safeW) * scale).rounded()) & ~1)
+        let scaledH = max(16, Int((Double(safeH) * scale).rounded()) & ~1)
+        return (scaledW, scaledH)
+    }
+
+    /// Estimates output file size in bytes using the exact same target bitrate passed to `AVAssetWriter`.
     nonisolated func estimateOutputBytes(
         originalBytes: Int64,
         durationSeconds: TimeInterval,
@@ -66,28 +128,16 @@ enum VideoCompressionPreset: String, CaseIterable, Identifiable, Codable, Sendab
     ) -> Int64 {
         guard originalBytes > 0 else { return 0 }
         let safeDuration = max(1.0, durationSeconds)
-        let resolutionFactor: Double
-        if self == .highQualityOriginal {
-            let maxEdge = max(pixelWidth, pixelHeight)
-            resolutionFactor = maxEdge >= 3000 ? 1.45 : (maxEdge >= 1800 ? 0.85 : 0.65)
-        } else {
-            resolutionFactor = 1.0
-        }
-
-        let bitrateBytes = Int64(((targetBitsPerSecond * resolutionFactor) / 8.0) * safeDuration)
-        // Include ~128 kbps audio + container overhead.
-        let audioOverhead = Int64(16_000.0 * safeDuration)
-        let bitrateEstimate = bitrateBytes + audioOverhead
-
-        // Blend with a conservative ratio cap so already-compact videos don't show unrealistic savings.
-        let maxRatio: Double
-        switch self {
-        case .balanced1080p: maxRatio = 0.62
-        case .highQualityOriginal: maxRatio = 0.78
-        case .spaceSaver: maxRatio = 0.42
-        }
-        let ratioCap = Int64(Double(originalBytes) * maxRatio)
-        return max(120_000, min(originalBytes, min(bitrateEstimate, ratioCap)))
+        let videoBps = effectiveVideoBitrate(
+            originalBytes: originalBytes,
+            durationSeconds: safeDuration,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight
+        )
+        // Include 128 kbps AAC audio + ~4% MP4/MOV container overhead.
+        let totalBps = videoBps + Self.targetAudioBitsPerSecond
+        let estimated = Int64(((totalBps / 8.0) * safeDuration) * 1.04)
+        return max(120_000, min(originalBytes, estimated))
     }
 }
 
@@ -220,6 +270,8 @@ final class VideoCompressionService {
     private(set) var statusText: String = ""
     private(set) var queueState: VideoCompressionQueueState?
     private(set) var pendingOriginalAssets: [PHAsset] = []
+    private(set) var pendingOriginalBytes: Int64 = 0
+    private(set) var pendingCompressedBytes: Int64 = 0
     private(set) var pendingReclaimableBytes: Int64 = 0
     private(set) var lastErrorMessage: String?
 
@@ -354,6 +406,8 @@ final class VideoCompressionService {
         queueState = initialState
         persistQueueState()
         pendingOriginalAssets = []
+        pendingOriginalBytes = 0
+        pendingCompressedBytes = 0
         pendingReclaimableBytes = 0
         lastErrorMessage = nil
 
@@ -396,6 +450,8 @@ final class VideoCompressionService {
 
     func clearPendingOriginals() {
         pendingOriginalAssets = []
+        pendingOriginalBytes = 0
+        pendingCompressedBytes = 0
         pendingReclaimableBytes = 0
     }
 
@@ -434,6 +490,8 @@ final class VideoCompressionService {
             )
             smartListsStore.removeDeletedAssets(ids: deletedIDs)
             pendingOriginalAssets = []
+            pendingOriginalBytes = 0
+            pendingCompressedBytes = 0
             pendingReclaimableBytes = 0
             statusText = "Moved \(deletedCount) original \(deletedCount == 1 ? "video" : "videos") to Recently Deleted"
             return deletedCount
@@ -449,59 +507,9 @@ final class VideoCompressionService {
 
     private func runOrSubmitContinuedQueue() async {
         Self.activeBackgroundService = self
-
-        #if !targetEnvironment(simulator)
-        if #available(iOS 26.0, *) {
-            let remaining = queueState?.remainingAssetIDs.count ?? 0
-            let runIdentifier = "\(Self.backgroundTaskPrefix)\(UUID().uuidString.prefix(8).lowercased())"
-
-            // Register this exact concrete run ID ONCE before submitting;
-            // never call submit() unless register() returns true (prevents NSInternalInconsistencyException).
-            let didRegister: Bool
-            if Self.registeredContinuedTaskIDs.contains(runIdentifier) {
-                didRegister = true
-            } else {
-                let ok = BGTaskScheduler.shared.register(
-                    forTaskWithIdentifier: runIdentifier,
-                    using: nil
-                ) { task in
-                    guard let continuedTask = task as? BGContinuedProcessingTask else {
-                        task.setTaskCompleted(success: false)
-                        return
-                    }
-                    Task { @MainActor in
-                        await Self.handleContinuedProcessingTask(continuedTask)
-                    }
-                }
-                if ok {
-                    Self.registeredContinuedTaskIDs.insert(runIdentifier)
-                }
-                didRegister = ok
-            }
-
-            if didRegister {
-                let request = BGContinuedProcessingTaskRequest(
-                    identifier: runIdentifier,
-                    title: "Compressing Videos",
-                    subtitle: "\(remaining) \(remaining == 1 ? "video" : "videos") queued (HEVC)"
-                )
-                // Use `.fail` so if iOS cannot launch the continued task immediately,
-                // we fall through cleanly to direct foreground execution instead of hanging.
-                request.strategy = .fail
-
-                if (try? BGTaskScheduler.shared.submit(request)) != nil {
-                    statusText = "Starting HEVC compression…"
-                    // Wait briefly for the system launch handler to claim `isCompressing`;
-                    // if iOS does not launch it right away, fall back smoothly to foreground execution.
-                    try? await Task.sleep(for: .milliseconds(450))
-                    if isCompressing || queueState == nil || queueState?.isFinished == true {
-                        return
-                    }
-                }
-            }
-        }
-        #endif
-
+        // Execute directly at userInitiated priority with UIBackgroundTask protection and
+        // screen-idle guard so foreground hardware HEVC encoding runs at full speed without
+        // iOS background-scheduler stalls or premature expiration.
         await executeQueue(onItemProgress: nil)
     }
 
@@ -516,10 +524,11 @@ final class VideoCompressionService {
         }
 
         isCompressing = true
+        UIApplication.shared.isIdleTimerDisabled = true
         let preset = initialState.preset
         let totalCount = initialState.orderedAssetIDs.count
 
-        // Universal background-time protection so short app switches never interrupt encoding.
+        // Universal background-time protection so brief app switches never kill an active encode.
         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
         bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "SwipeCleanHEVCCompression") { [weak self] in
             Task { @MainActor [weak self] in
@@ -545,11 +554,11 @@ final class VideoCompressionService {
                 self.queueState = state
                 self.persistQueueState()
 
-                let subtitle = "Compressing video \(completedSoFar + 1) of \(totalCount)…"
-                self.statusText = subtitle
+                let baseLabel = "Compressing video \(completedSoFar + 1) of \(totalCount)…"
+                self.statusText = baseLabel
                 let baseFraction = Double(completedSoFar) / Double(max(1, totalCount))
                 self.progress = baseFraction
-                onItemProgress?(baseFraction, subtitle)
+                onItemProgress?(baseFraction, baseLabel)
 
                 let phAsset = await Task.detached(priority: .userInitiated) {
                     Self.fetchSingleAsset(localIdentifier: assetID)
@@ -565,6 +574,12 @@ final class VideoCompressionService {
                     let result = try await Self.compressAndSaveVideo(
                         asset: phAsset,
                         preset: preset,
+                        onStatus: { [weak self] status in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.isCompressing else { return }
+                                self.statusText = status
+                            }
+                        },
                         onProgress: { [weak self] itemFraction in
                             Task { @MainActor [weak self] in
                                 guard let self, self.isCompressing else { return }
@@ -573,13 +588,15 @@ final class VideoCompressionService {
                                     (Double(completedSoFar) + itemFraction) / Double(max(1, totalCount))
                                 )
                                 self.progress = overall
-                                onItemProgress?(overall, subtitle)
+                                onItemProgress?(overall, self.statusText)
                             }
                         }
                     )
                     if result.accepted {
                         state.markCompleted(assetID, savedBytes: result.savedBytes)
                         self.pendingOriginalAssets.append(phAsset)
+                        self.pendingOriginalBytes += result.originalBytes
+                        self.pendingCompressedBytes += result.compressedBytes
                         self.pendingReclaimableBytes += result.savedBytes
                     } else {
                         state.markSkipped(assetID)
@@ -611,7 +628,7 @@ final class VideoCompressionService {
                     let skipped = finalState.skippedAssetIDs.count
                     self.progress = 1.0
                     if converted > 0 {
-                        self.statusText = "Compressed \(converted) \(converted == 1 ? "video" : "videos") · Est. \(ByteFormatter.string(from: saved)) saved"
+                        self.statusText = "Compressed \(converted) \(converted == 1 ? "video" : "videos") · \(ByteFormatter.string(from: saved)) saved"
                     } else if skipped > 0 {
                         self.statusText = "Skipped \(skipped) \(skipped == 1 ? "video" : "videos") (already optimal)"
                     } else {
@@ -627,6 +644,7 @@ final class VideoCompressionService {
         await task.value
         compressionTask = nil
         isCompressing = false
+        UIApplication.shared.isIdleTimerDisabled = false
 
         if bgTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(bgTaskID)
@@ -706,30 +724,50 @@ final class VideoCompressionService {
         PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
     }
 
-    private nonisolated static func fetchAVAsset(for phAsset: PHAsset) async throws -> AVAsset {
+    private nonisolated static func fetchAVAsset(
+        for phAsset: PHAsset,
+        onDownloadProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> AVAsset {
         let options = PHVideoRequestOptions()
         options.deliveryMode = .highQualityFormat
         options.isNetworkAccessAllowed = true
+        options.progressHandler = { progress, _, _, _ in
+            onDownloadProgress?(progress)
+        }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, info in
-                let shouldResume = resumed.withLock { alreadyResumed -> Bool in
-                    if alreadyResumed { return false }
-                    alreadyResumed = true
-                    return true
-                }
-                guard shouldResume else { return }
+        let requestIDBox = OSAllocatedUnfairLock<PHImageRequestID>(initialState: PHInvalidImageRequestID)
 
-                if let error = info?[PHImageErrorKey] as? Error {
-                    continuation.resume(throwing: error)
-                    return
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let resumed = OSAllocatedUnfairLock(initialState: false)
+                let reqID = PHImageManager.default().requestAVAsset(forVideo: phAsset, options: options) { avAsset, _, info in
+                    let shouldResume = resumed.withLock { alreadyResumed -> Bool in
+                        if alreadyResumed { return false }
+                        alreadyResumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+
+                    if let cancelled = info?[PHImageCancelledKey] as? Bool, cancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    if let avAsset {
+                        continuation.resume(returning: avAsset)
+                    } else {
+                        continuation.resume(throwing: CompressionError.unavailableVideoAsset)
+                    }
                 }
-                if let avAsset {
-                    continuation.resume(returning: avAsset)
-                } else {
-                    continuation.resume(throwing: CompressionError.unavailableVideoAsset)
-                }
+                requestIDBox.withLock { $0 = reqID }
+            }
+        } onCancel: {
+            let id = requestIDBox.withLock { $0 }
+            if id != PHInvalidImageRequestID {
+                PHImageManager.default().cancelImageRequest(id)
             }
         }
     }
@@ -754,20 +792,30 @@ final class VideoCompressionService {
             duration: CMTime(seconds: window.duration, preferredTimescale: 600)
         )
 
-        let compressedSampleBytes = try await runExportSession(
-            avAsset: avAsset,
-            preset: preset,
-            outputURL: outputURL,
-            timeRange: timeRange
-        )
-
-        let originalURL = (avAsset as? AVURLAsset)?.url
-        let fullEstimate = preset.estimateOutputBytes(
+        let targetBitrate = preset.effectiveVideoBitrate(
             originalBytes: originalBytes,
             durationSeconds: totalDuration,
             pixelWidth: asset.pixelWidth,
             pixelHeight: asset.pixelHeight
         )
+        let estimatedFullBytes = preset.estimateOutputBytes(
+            originalBytes: originalBytes,
+            durationSeconds: totalDuration,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight
+        )
+
+        let compressedSampleBytes = try await encodeHEVC(
+            avAsset: avAsset,
+            preset: preset,
+            targetVideoBitrate: targetBitrate,
+            estimatedTotalBytes: Int64(Double(estimatedFullBytes) * (window.duration / totalDuration)),
+            outputURL: outputURL,
+            timeRange: timeRange,
+            onProgress: nil
+        )
+
+        let originalURL = (avAsset as? AVURLAsset)?.url
 
         return VideoQualityPreviewClip(
             assetID: asset.localIdentifier,
@@ -777,7 +825,7 @@ final class VideoCompressionService {
             clipStartSeconds: window.start,
             clipDurationSeconds: window.duration,
             originalBytes: originalBytes,
-            estimatedFullCompressedBytes: fullEstimate,
+            estimatedFullCompressedBytes: estimatedFullBytes,
             sampleCompressedBytes: compressedSampleBytes
         )
     }
@@ -785,11 +833,34 @@ final class VideoCompressionService {
     private nonisolated static func compressAndSaveVideo(
         asset: PHAsset,
         preset: VideoCompressionPreset,
+        onStatus: (@Sendable (String) -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> SingleVideoCompressionResult {
-        let avAsset = try await fetchAVAsset(for: asset)
+        let avAsset = try await fetchAVAsset(for: asset) { dlProgress in
+            if dlProgress > 0 && dlProgress < 0.99 {
+                let pct = Int((dlProgress * 100).rounded())
+                onStatus?("Downloading from iCloud (\(pct)%)…")
+                onProgress?(dlProgress * 0.25)
+            }
+        }
+        try Task.checkCancellation()
+
         let originalBytes = PhotoLibraryManager.computeFileSize(for: asset)
+        let durationSeconds = max(1.0, asset.duration)
         let albumIDs = fetchContainingUserAlbumIDs(for: asset)
+
+        let targetBitrate = preset.effectiveVideoBitrate(
+            originalBytes: originalBytes,
+            durationSeconds: durationSeconds,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight
+        )
+        let estimatedTargetBytes = preset.estimateOutputBytes(
+            originalBytes: originalBytes,
+            durationSeconds: durationSeconds,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight
+        )
 
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwipeCleanVideoEncode", isDirectory: true)
@@ -799,12 +870,19 @@ final class VideoCompressionService {
             try? FileManager.default.removeItem(at: outputURL)
         }
 
-        let compressedBytes = try await runExportSession(
+        onStatus?("Encoding HEVC…")
+        let compressedBytes = try await encodeHEVC(
             avAsset: avAsset,
             preset: preset,
+            targetVideoBitrate: targetBitrate,
+            estimatedTotalBytes: estimatedTargetBytes,
             outputURL: outputURL,
             timeRange: nil,
-            onProgress: onProgress
+            onProgress: { encodeFraction in
+                let pct = Int((encodeFraction * 100).rounded())
+                onStatus?("Encoding HEVC (\(pct)%)…")
+                onProgress?(encodeFraction)
+            }
         )
 
         // Safety Guard: abort/skip automatically if compressed output is not smaller than original.
@@ -817,6 +895,7 @@ final class VideoCompressionService {
             )
         }
 
+        onStatus?("Saving to Photos…")
         try await saveCompressedVideo(
             fileURL: outputURL,
             creationDate: asset.creationDate,
@@ -833,9 +912,397 @@ final class VideoCompressionService {
         )
     }
 
-    private nonisolated static func runExportSession(
+    /// Hardware-accelerated bitrate-controlled HEVC encoder using `AVAssetReader` + `AVAssetWriter`
+    /// so actual compressed file size closely matches the UI estimate and frames pump smoothly without freezes.
+    /// Falls back cleanly to `AVAssetExportSession` (with `fileLengthLimit`) for exotic compositions.
+    private nonisolated static func encodeHEVC(
         avAsset: AVAsset,
         preset: VideoCompressionPreset,
+        targetVideoBitrate: Double,
+        estimatedTotalBytes: Int64,
+        outputURL: URL,
+        timeRange: CMTimeRange?,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> Int64 {
+        do {
+            return try await transcodeWithAssetWriter(
+                avAsset: avAsset,
+                preset: preset,
+                targetVideoBitrate: targetVideoBitrate,
+                outputURL: outputURL,
+                timeRange: timeRange,
+                onProgress: onProgress
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Clean up any partial file before attempting bounded export-session fallback.
+            try? FileManager.default.removeItem(at: outputURL)
+            return try await runFallbackExportSession(
+                avAsset: avAsset,
+                preset: preset,
+                fileLengthLimit: estimatedTotalBytes > 0 ? Int64(Double(estimatedTotalBytes) * 1.12) : nil,
+                outputURL: outputURL,
+                timeRange: timeRange,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    private nonisolated static func transcodeWithAssetWriter(
+        avAsset: AVAsset,
+        preset: VideoCompressionPreset,
+        targetVideoBitrate: Double,
+        outputURL: URL,
+        timeRange: CMTimeRange?,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> Int64 {
+        let videoTracks = try await avAsset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first else {
+            throw CompressionError.unavailableVideoAsset
+        }
+
+        let naturalSize = try await videoTrack.load(.naturalSize)
+        let preferredTransform = try await videoTrack.load(.preferredTransform)
+        let assetDuration = try await avAsset.load(.duration)
+        let audioTracks = (try? await avAsset.loadTracks(withMediaType: .audio)) ?? []
+
+        let dims = preset.targetDimensions(
+            pixelWidth: Int(abs(naturalSize.width).rounded()),
+            pixelHeight: Int(abs(naturalSize.height).rounded())
+        )
+
+        let reader = try AVAssetReader(asset: avAsset)
+        if let timeRange {
+            reader.timeRange = timeRange
+        }
+
+        let videoReaderSettings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        ]
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: videoReaderSettings)
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else {
+            throw CompressionError.unsupportedExportPreset
+        }
+        reader.add(videoOutput)
+
+        try? FileManager.default.removeItem(at: outputURL)
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let compressionProps: [String: Any] = [
+            AVVideoAverageBitRateKey: Int(max(350_000, targetVideoBitrate).rounded()),
+            AVVideoExpectedSourceFrameRateKey: 30,
+            AVVideoAllowFrameReorderingKey: true
+        ]
+        let videoWriterSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.hevc,
+            AVVideoWidthKey: dims.width,
+            AVVideoHeightKey: dims.height,
+            AVVideoScalingModeKey: AVVideoScalingModeResizeAspect,
+            AVVideoCompressionPropertiesKey: compressionProps
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoWriterSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        videoInput.transform = preferredTransform
+        guard writer.canAdd(videoInput) else {
+            throw CompressionError.unsupportedExportPreset
+        }
+        writer.add(videoInput)
+
+        // Optional audio track transcoding (downmixes 4-ch Spatial Audio / 48 kHz cleanly to stereo AAC 128 kbps)
+        var audioOutput: AVAssetReaderTrackOutput?
+        var audioInput: AVAssetWriterInput?
+        if let audioTrack = audioTracks.first {
+            let audioReadSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 44_100,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            let aOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: audioReadSettings)
+            aOut.alwaysCopiesSampleData = false
+
+            let audioWriteSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVEncoderBitRateKey: Int(VideoCompressionPreset.targetAudioBitsPerSecond),
+                AVNumberOfChannelsKey: 2,
+                AVSampleRateKey: 44_100
+            ]
+            let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: audioWriteSettings)
+            aIn.expectsMediaDataInRealTime = false
+
+            if reader.canAdd(aOut) && writer.canAdd(aIn) {
+                reader.add(aOut)
+                writer.add(aIn)
+                audioOutput = aOut
+                audioInput = aIn
+            }
+        }
+
+        let startSeconds = timeRange?.start.seconds ?? 0
+        let totalSeconds = max(
+            0.25,
+            timeRange?.duration.seconds ?? assetDuration.seconds
+        )
+
+        guard reader.startReading(), writer.startWriting() else {
+            throw CompressionError.exportFailed(
+                reader.error?.localizedDescription ?? writer.error?.localizedDescription ?? "Unable to start HEVC encoder."
+            )
+        }
+
+        let sessionStartTime = timeRange?.start ?? .zero
+        writer.startSession(atSourceTime: sessionStartTime)
+
+        final class WriterSessionBox: @unchecked Sendable {
+            let reader: AVAssetReader
+            let writer: AVAssetWriter
+            let videoOutput: AVAssetReaderTrackOutput
+            let videoInput: AVAssetWriterInput
+            let audioOutput: AVAssetReaderTrackOutput?
+            let audioInput: AVAssetWriterInput?
+            let cancelled = OSAllocatedUnfairLock(initialState: false)
+            let onCancelHook = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+
+            init(
+                reader: AVAssetReader,
+                writer: AVAssetWriter,
+                videoOutput: AVAssetReaderTrackOutput,
+                videoInput: AVAssetWriterInput,
+                audioOutput: AVAssetReaderTrackOutput?,
+                audioInput: AVAssetWriterInput?
+            ) {
+                self.reader = reader
+                self.writer = writer
+                self.videoOutput = videoOutput
+                self.videoInput = videoInput
+                self.audioOutput = audioOutput
+                self.audioInput = audioInput
+            }
+
+            func cancel() {
+                let shouldCancel = cancelled.withLock { already -> Bool in
+                    if already { return false }
+                    already = true
+                    return true
+                }
+                guard shouldCancel else { return }
+                reader.cancelReading()
+                writer.cancelWriting()
+                let hook = onCancelHook.withLock { h -> (@Sendable () -> Void)? in
+                    let copy = h
+                    h = nil
+                    return copy
+                }
+                hook?()
+            }
+
+            var isCancelled: Bool {
+                cancelled.withLock { $0 }
+            }
+        }
+
+        let box = WriterSessionBox(
+            reader: reader,
+            writer: writer,
+            videoOutput: videoOutput,
+            videoInput: videoInput,
+            audioOutput: audioOutput,
+            audioInput: audioInput
+        )
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let videoQueue = DispatchQueue(
+                    label: "com.swipeclean.hevc.video",
+                    qos: .userInitiated,
+                    autoreleaseFrequency: .workItem
+                )
+                let audioQueue = DispatchQueue(
+                    label: "com.swipeclean.hevc.audio",
+                    qos: .userInitiated,
+                    autoreleaseFrequency: .workItem
+                )
+
+                let group = DispatchGroup()
+                let lastProgressEmit = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+                let continuationResumed = OSAllocatedUnfairLock(initialState: false)
+
+                let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+                    let shouldResume = continuationResumed.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+                    switch result {
+                    case .success: continuation.resume()
+                    case .failure(let error): continuation.resume(throwing: error)
+                    }
+                }
+
+                // Pump video frames with explicit autoreleasepool & backpressure
+                group.enter()
+                let videoFinished = OSAllocatedUnfairLock(initialState: false)
+                let finishVideo: @Sendable () -> Void = {
+                    let shouldLeave = videoFinished.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldLeave {
+                        box.videoInput.markAsFinished()
+                        group.leave()
+                    }
+                }
+
+                let audioFinished = OSAllocatedUnfairLock(initialState: false)
+                let finishAudio: @Sendable () -> Void = {
+                    guard let aIn = box.audioInput else { return }
+                    let shouldLeave = audioFinished.withLock { done -> Bool in
+                        if done { return false }
+                        done = true
+                        return true
+                    }
+                    if shouldLeave {
+                        aIn.markAsFinished()
+                        group.leave()
+                    }
+                }
+
+                box.onCancelHook.withLock {
+                    $0 = {
+                        finishVideo()
+                        finishAudio()
+                        resumeOnce(.failure(CancellationError()))
+                    }
+                }
+
+                box.videoInput.requestMediaDataWhenReady(on: videoQueue) {
+                    while box.videoInput.isReadyForMoreMediaData {
+                        if box.isCancelled || box.writer.status == .failed || box.writer.status == .cancelled {
+                            finishVideo()
+                            return
+                        }
+
+                        var reachedEnd = false
+                        autoreleasepool {
+                            if let sample = box.videoOutput.copyNextSampleBuffer() {
+                                let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                                if pts.isFinite {
+                                    let now = CFAbsoluteTimeGetCurrent()
+                                    let shouldEmit = lastProgressEmit.withLock { last -> Bool in
+                                        if now - last >= 0.16 {
+                                            last = now
+                                            return true
+                                        }
+                                        return false
+                                    }
+                                    if shouldEmit {
+                                        let fraction = min(0.99, max(0.0, (pts - startSeconds) / totalSeconds))
+                                        onProgress?(fraction)
+                                    }
+                                }
+                                if !box.videoInput.append(sample) {
+                                    reachedEnd = true
+                                }
+                            } else {
+                                reachedEnd = true
+                            }
+                        }
+
+                        if reachedEnd {
+                            finishVideo()
+                            return
+                        }
+                    }
+                }
+
+                // Pump audio samples in parallel on dedicated audio queue
+                if let aOut = box.audioOutput, let aIn = box.audioInput {
+                    group.enter()
+                    aIn.requestMediaDataWhenReady(on: audioQueue) {
+                        while aIn.isReadyForMoreMediaData {
+                            if box.isCancelled || box.writer.status == .failed || box.writer.status == .cancelled {
+                                finishAudio()
+                                return
+                            }
+
+                            var reachedEnd = false
+                            autoreleasepool {
+                                if let sample = aOut.copyNextSampleBuffer() {
+                                    if !aIn.append(sample) {
+                                        reachedEnd = true
+                                    }
+                                } else {
+                                    reachedEnd = true
+                                }
+                            }
+
+                            if reachedEnd {
+                                finishAudio()
+                                return
+                            }
+                        }
+                    }
+                }
+
+                group.notify(queue: videoQueue) {
+                    box.onCancelHook.withLock { $0 = nil }
+                    if box.isCancelled {
+                        resumeOnce(.failure(CancellationError()))
+                        return
+                    }
+                    if box.reader.status == .failed {
+                        box.writer.cancelWriting()
+                        resumeOnce(
+                            .failure(
+                                CompressionError.exportFailed(
+                                    box.reader.error?.localizedDescription ?? "Failed reading source video."
+                                )
+                            )
+                        )
+                        return
+                    }
+                    box.writer.finishWriting {
+                        if box.isCancelled || box.writer.status == .cancelled {
+                            resumeOnce(.failure(CancellationError()))
+                        } else if box.writer.status == .completed {
+                            onProgress?(1.0)
+                            resumeOnce(.success(()))
+                        } else {
+                            resumeOnce(
+                                .failure(
+                                    CompressionError.exportFailed(
+                                        box.writer.error?.localizedDescription ?? "HEVC writer failed."
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+
+        let values = try? outputURL.resourceValues(forKeys: [.fileSizeKey])
+        let outputSize = Int64(values?.fileSize ?? 0)
+        guard outputSize > 0 else {
+            throw CompressionError.exportFailed("Compressed file was empty.")
+        }
+        return outputSize
+    }
+
+    private nonisolated static func runFallbackExportSession(
+        avAsset: AVAsset,
+        preset: VideoCompressionPreset,
+        fileLengthLimit: Int64?,
         outputURL: URL,
         timeRange: CMTimeRange?,
         onProgress: (@Sendable (Double) -> Void)? = nil
@@ -855,6 +1322,9 @@ final class VideoCompressionService {
         }
 
         session.shouldOptimizeForNetworkUse = true
+        if let fileLengthLimit, fileLengthLimit > 200_000 {
+            session.fileLengthLimit = fileLengthLimit
+        }
         if let timeRange {
             session.timeRange = timeRange
         }
